@@ -30,6 +30,8 @@ bot = commands.Bot(command_prefix='!', intents=intents)
 pool = None
 
 SCHEMA = '''
+CREATE TABLE IF NOT EXISTS info_config (guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS info_accounts (guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,message_id BIGINT,channel_id BIGINT,webhook_id BIGINT,source_id BIGINT,PRIMARY KEY(guild_id,user_id));
 CREATE TABLE IF NOT EXISTS events (
  id BIGSERIAL PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('giveaway','first')),
  guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, message_id BIGINT,
@@ -610,8 +612,96 @@ async def announce_homework(message: discord.Message):
         log.exception("Homework announcement failed: message=%s", message.id)
 
 
+INFO_LOCK = asyncio.Lock()
+
+async def info_admin(i):
+    if i.guild_id != OWNER_GUILD_ID or not i.user.guild_permissions.administrator:
+        await i.response.send_message('관리자만 사용할 수 있습니다.', ephemeral=True)
+        return False
+    return True
+
+@bot.tree.command(name='정보채널설정', description='계정 정보를 모을 채널을 지정합니다.')
+@app_commands.default_permissions(administrator=True)
+async def info_channel(i: discord.Interaction, 채널: discord.TextChannel):
+    if not await info_admin(i): return
+    p = 채널.permissions_for(i.guild.me)
+    if not (p.view_channel and p.manage_webhooks and p.read_message_history and p.attach_files):
+        return await i.response.send_message('채널 보기, 기록 읽기, 파일 첨부, 웹후크 관리 권한을 확인하세요.', ephemeral=True)
+    async with INFO_LOCK:
+        await pool.execute('INSERT INTO info_config(guild_id,channel_id) VALUES($1,$2) ON CONFLICT(guild_id) DO UPDATE SET channel_id=EXCLUDED.channel_id', i.guild_id, 채널.id)
+    await i.response.send_message(f'정보 수집 채널: {채널.mention}', ephemeral=True)
+
+@bot.tree.command(name='정보계정등록', description='정보를 수집할 계정을 등록합니다.')
+@app_commands.default_permissions(administrator=True)
+async def info_add(i: discord.Interaction, 유저: discord.Member):
+    if not await info_admin(i): return
+    async with INFO_LOCK:
+        await pool.execute('INSERT INTO info_accounts(guild_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', i.guild_id, 유저.id)
+    await i.response.send_message(f'{유저.display_name} 등록 완료', ephemeral=True)
+
+@bot.tree.command(name='정보계정삭제', description='계정의 정보 수집을 중단합니다.')
+@app_commands.default_permissions(administrator=True)
+async def info_remove(i: discord.Interaction, 유저: discord.Member):
+    if not await info_admin(i): return
+    async with INFO_LOCK:
+        await pool.execute('DELETE FROM info_accounts WHERE guild_id=$1 AND user_id=$2', i.guild_id, 유저.id)
+    await i.response.send_message('등록 해제 완료. 기존 게시물은 직접 삭제할 수 있습니다.', ephemeral=True)
+
+@bot.tree.command(name='정보계정목록', description='등록된 정보 수집 계정을 확인합니다.')
+@app_commands.default_permissions(administrator=True)
+async def info_list(i: discord.Interaction):
+    if not await info_admin(i): return
+    rows = await pool.fetch('SELECT user_id FROM info_accounts WHERE guild_id=$1 ORDER BY user_id', i.guild_id)
+    ch = await pool.fetchval('SELECT channel_id FROM info_config WHERE guild_id=$1', i.guild_id)
+    lines = [f'<@{r["user_id"]}>' for r in rows]
+    await i.response.send_message(f'수집 채널: {f"<#{ch}>" if ch else "미설정"}\n등록 계정: {len(rows)}명', ephemeral=True)
+    for n in range(0,len(lines),50):
+        await i.followup.send('\n'.join(lines[n:n+50]), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+async def collect_info(message):
+    if not message.guild or message.guild.id != OWNER_GUILD_ID or message.author.id != DODO_BOT_ID: return
+    legacy = getattr(message, 'interaction', None)
+    meta = getattr(message, 'interaction_metadata', None)
+    user = getattr(meta, 'user', None) or getattr(legacy, 'user', None)
+    name = getattr(legacy, 'name', None) or getattr(meta, 'name', None)
+    if not user: return
+    # Modern interaction metadata may omit command names. Fail closed rather than collect unrelated images.
+    if name != '정보':
+        if not name and message.attachments:
+            log.info('Info image skipped: command name unavailable message=%s', message.id)
+        return
+    images = [a for a in message.attachments if (a.content_type or '').startswith('image/') or a.filename.lower().endswith(('.png','.jpg','.jpeg','.webp','.gif'))]
+    if not images: return
+    try:
+        async with INFO_LOCK:
+            row = await pool.fetchrow('SELECT * FROM info_accounts WHERE guild_id=$1 AND user_id=$2', message.guild.id,user.id)
+            if not row or (row['source_id'] or 0) >= message.id: return
+            cid = await pool.fetchval('SELECT channel_id FROM info_config WHERE guild_id=$1',message.guild.id)
+            if not cid: return
+            channel = bot.get_channel(cid) or await bot.fetch_channel(cid)
+            if channel.guild.id != OWNER_GUILD_ID: return
+            hooks = await channel.webhooks()
+            hook = next((h for h in hooks if h.name == '도도 계정 정보' and h.user and h.user.id == bot.user.id and h.token),None)
+            if hook is None: hook = await channel.create_webhook(name='도도 계정 정보')
+            member = message.guild.get_member(user.id) or await message.guild.fetch_member(user.id)
+            files = [await a.to_file() for a in images[:10]]
+            content = f'정보 갱신: <t:{int(message.created_at.timestamp())}:f>'
+            sent = None
+            if row['message_id'] and row['channel_id'] == cid and row['webhook_id'] == hook.id:
+                try:
+                    sent = await hook.edit_message(row['message_id'], content=content, attachments=files, allowed_mentions=discord.AllowedMentions.none())
+                except discord.NotFound:
+                    files = [await a.to_file() for a in images[:10]]
+            if sent is None:
+                sent = await hook.send(content=content, username=member.display_name[:80], avatar_url=member.display_avatar.url, files=files, wait=True, allowed_mentions=discord.AllowedMentions.none())
+            await pool.execute('UPDATE info_accounts SET message_id=$3,channel_id=$4,webhook_id=$5,source_id=$6 WHERE guild_id=$1 AND user_id=$2',message.guild.id,user.id,sent.id,cid,hook.id,message.id)
+    except Exception:
+        log.exception('Info collection failed message=%s',message.id)
+
+
 @bot.event
 async def on_message_edit(before: discord.Message, after: discord.Message):
+    await collect_info(after)
     await notify_transfer_recipient(after)
     await announce_homework(after)
 
@@ -623,6 +713,7 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
     try:
         channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
         message = await channel.fetch_message(payload.message_id)
+        await collect_info(message)
         await notify_transfer_recipient(message)
         await announce_homework(message)
     except (discord.Forbidden, discord.HTTPException, AttributeError):
@@ -633,6 +724,7 @@ async def on_message(message:discord.Message):
     if message.guild is None:
         return
     if message.author.id == DODO_BOT_ID:
+        await collect_info(message)
         await notify_transfer_recipient(message)
         await announce_homework(message)
         return
