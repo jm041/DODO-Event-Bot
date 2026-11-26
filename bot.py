@@ -383,23 +383,47 @@ async def notify_transfer_recipient(message: discord.Message):
             log.info("Dodo transfer detected: msg=%s from_channel=%s recipient=%s amount=%s",
                      message.id, message.channel.id, recipient_id, amount)
             try:
-                target = message
+                notification_channel = message.channel
                 if message.channel.id != TRANSFER_LOG_CHANNEL_ID:
-                    log_channel = message.guild.get_channel(TRANSFER_LOG_CHANNEL_ID)
-                    if log_channel is None:
-                        log_channel = await bot.fetch_channel(TRANSFER_LOG_CHANNEL_ID)
+                    notification_channel = message.guild.get_channel(TRANSFER_LOG_CHANNEL_ID) or await bot.fetch_channel(TRANSFER_LOG_CHANNEL_ID)
+                meta = getattr(message, "interaction_metadata", None) or getattr(message, "interaction", None)
+                actor = getattr(meta, "user", None)
+                hook = None
+                identity = {}
+                if actor is not None:
+                    try:
+                        member = message.guild.get_member(actor.id) or await message.guild.fetch_member(actor.id)
+                        hooks = await notification_channel.webhooks()
+                        hook = next((h for h in hooks if h.name == "도도 송금 내역" and h.user is not None and h.user.id == bot.user.id and h.token), None)
+                        if hook is None:
+                            hook = await notification_channel.create_webhook(name="도도 송금 내역")
+                        identity = dict(username=member.display_name[:80], avatar_url=member.display_avatar.url)
+                    except discord.HTTPException:
+                        hook = None
+                        log.exception("Transfer webhook setup failed: msg=%s", message.id)
+                else:
+                    log.warning("Transfer actor unavailable: msg=%s", message.id)
+
+                async def send_transfer(content, mentions, embeds=None):
+                    kwargs = dict(content=content, allowed_mentions=mentions)
+                    if embeds is not None:
+                        kwargs["embeds"] = embeds
+                    if hook is not None:
+                        try:
+                            return await hook.send(**kwargs, **identity, wait=True)
+                        except discord.HTTPException:
+                            log.exception("Transfer webhook send failed; using bot: msg=%s", message.id)
+                    return await notification_channel.send(**kwargs)
+
+                if message.channel.id != TRANSFER_LOG_CHANNEL_ID:
                     copied_embeds = [discord.Embed.from_dict(e.to_dict()) for e in message.embeds[:10]]
                     safe_content = discord.utils.escape_mentions(message.content or "")
                     header = f"📨 **송금 내역 전달** · [원본 메시지]({message.jump_url})"
-                    target = await log_channel.send(
-                        content=header + ("\n" + safe_content[:1500] if safe_content else ""),
-                        embeds=copied_embeds,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                # Send a regular channel message (not a reply) below the transfer record.
-                await target.channel.send(
+                    content = header + ("\n" + safe_content[:1500] if safe_content else "")
+                    await send_transfer(content, discord.AllowedMentions.none(), copied_embeds)
+                await send_transfer(
                     f"💰 <@{recipient_id}>님에게 **{amount:,}원**이 송금되었습니다!",
-                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=recipient_id)], roles=False, everyone=False),
+                    discord.AllowedMentions(users=[discord.Object(id=recipient_id)], roles=False, everyone=False),
                 )
                 _notified_transfers.add(message.id)
             except (discord.Forbidden, discord.HTTPException):
